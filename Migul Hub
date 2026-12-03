@@ -1,0 +1,1189 @@
+--[[
+    megui | MacLib Edition (PC Client & Delta Mobile)
+    - UI Library: biggaboy212/Maclib (macOS-style)
+    - Toggle Menu: Tap floating [megui] pill (Delta Mobile / PC) or press RightShift (PC)
+    - Features:
+      * Aimbot (Players + NPCs, FOV, Smoothness, Head/Torso, Team/Wall Check, Max Distance, Hold RMB)
+      * Triggerbot
+      * Combat & Gun (Auto Reload, Auto Enter Range, No Recoil/Spread/Range, + GAME_CONFIG-gated OBHBG)
+      * FOV & Visuals (Aimbot FOV Circle + Color, Custom Camera FOV + Reset)
+      * Anti-Lag (FPS Boost: shadows, particles, decals/materials, lighting effects)
+      * Player & Settings (Anti Knockback, Inf Stamina [Cfg], Gun Sniper [Cfg], Menu Scale, BG Image URL/ID)
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    return
+end
+
+-- ============================================================================
+-- GAME_CONFIG (Build-dependent values for ONE BLOCK HORRORS BUT GUN)
+-- nil = UNSET / UNKNOWN (verify in-game via [Dump Remotes & Tool] / RemoteSpy)
+-- ============================================================================
+local GAME_CONFIG = {
+    GameName = "ONE BLOCK HORRORS BUT GUN",
+    ShootRemotePath = nil,      -- UNKNOWN: e.g. "Remotes.Shoot"
+    ReloadRemotePath = nil,     -- UNKNOWN: e.g. "Remotes.Reload"
+    RerollRemotePath = nil,     -- UNKNOWN: e.g. "Remotes.RerollGun"
+    TargetGunName = "Minigun",
+    RerollDelaySec = 0.25,
+    StaminaKey = nil,           -- UNKNOWN: e.g. "Stamina"
+    RecoilKeys = { "Recoil", "CameraRecoil", "Kick" },
+    SpreadKeys = { "Spread", "Accuracy", "Bloom" },
+    RangeKeys  = { "Range", "MaxDistance" },
+    MagKeys    = { "Ammo", "Mag", "MaxAmmo", "ClipSize" },
+    BuildShootArgs = nil,       -- UNKNOWN: function(tool, targetPart, camPos) -> { ... }
+    PelletStackCount = 12,
+    PelletSplitMaxMobs = 5,
+}
+
+-- Load official MacLib
+local okLib, MacLib = pcall(function()
+    return loadstring(game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
+end)
+if not okLib or type(MacLib) ~= "table" then
+    warn("[megui] Failed to load MacLib:", MacLib)
+    return
+end
+
+-- Cleanup helper for our auxiliary ScreenGui (FOV Circle + Floating Toggle)
+local AUX_GUI_NAME = "MeguiAuxOverlay"
+local function getGuiParent()
+    local okGetHui, hui = pcall(function()
+        return gethui and gethui()
+    end)
+    if okGetHui and typeof(hui) == "Instance" then
+        return hui
+    end
+    local okCore = pcall(function()
+        local _ = CoreGui:GetChildren()
+    end)
+    if okCore then
+        return CoreGui
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local guiParent = getGuiParent()
+do
+    local old = guiParent:FindFirstChild(AUX_GUI_NAME)
+    if old then
+        old:Destroy()
+    end
+end
+
+local connections = {}
+local function track(conn)
+    table.insert(connections, conn)
+    return conn
+end
+
+local function resolvePath(root, dotPath)
+    if type(dotPath) ~= "string" or dotPath == "" then
+        return nil
+    end
+    local cur = root
+    for seg in string.gmatch(dotPath, "[^%.]+") do
+        if not cur then
+            return nil
+        end
+        cur = cur:FindFirstChild(seg)
+    end
+    return cur
+end
+
+-- Auxiliary Overlay (FOV Circle + Floating Toggle Pill for Mobile/PC)
+local AuxGui = Instance.new("ScreenGui")
+AuxGui.Name = AUX_GUI_NAME
+AuxGui.ResetOnSpawn = false
+AuxGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+AuxGui.IgnoreGuiInset = true
+AuxGui.Parent = guiParent
+
+local FovCircle = Instance.new("Frame")
+FovCircle.Name = "FovCircle"
+FovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FovCircle.Position = UDim2.fromScale(0.5, 0.5)
+FovCircle.Size = UDim2.fromOffset(240, 240)
+FovCircle.BackgroundTransparency = 1
+FovCircle.Visible = false
+FovCircle.Parent = AuxGui
+
+local fovCorner = Instance.new("UICorner")
+fovCorner.CornerRadius = UDim.new(1, 0)
+fovCorner.Parent = FovCircle
+
+local fovStroke = Instance.new("UIStroke")
+fovStroke.Color = Color3.fromRGB(90, 150, 255)
+fovStroke.Thickness = 1.6
+fovStroke.Transparency = 0.2
+fovStroke.Parent = FovCircle
+
+local FloatingBtn = Instance.new("TextButton")
+FloatingBtn.Name = "MeguiFloatingToggle"
+FloatingBtn.Size = UDim2.fromOffset(96, 32)
+FloatingBtn.Position = UDim2.new(0, 16, 0.5, -16)
+FloatingBtn.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+FloatingBtn.BackgroundTransparency = 0.08
+FloatingBtn.BorderSizePixel = 0
+FloatingBtn.Font = Enum.Font.GothamBold
+FloatingBtn.Text = "   megui"
+FloatingBtn.TextColor3 = Color3.fromRGB(240, 242, 248)
+FloatingBtn.TextSize = 12
+FloatingBtn.AutoButtonColor = false
+FloatingBtn.Parent = AuxGui
+
+local floatCorner = Instance.new("UICorner")
+floatCorner.CornerRadius = UDim.new(1, 0)
+floatCorner.Parent = FloatingBtn
+
+local floatStroke = Instance.new("UIStroke")
+floatStroke.Color = Color3.fromRGB(80, 136, 255)
+floatStroke.Thickness = 1.2
+floatStroke.Parent = FloatingBtn
+
+local FloatDot = Instance.new("Frame")
+FloatDot.Size = UDim2.fromOffset(7, 7)
+FloatDot.Position = UDim2.new(0, 13, 0.5, -3.5)
+FloatDot.BackgroundColor3 = Color3.fromRGB(145, 152, 170)
+FloatDot.BorderSizePixel = 0
+FloatDot.Parent = FloatingBtn
+
+local dotCorner = Instance.new("UICorner")
+dotCorner.CornerRadius = UDim.new(1, 0)
+dotCorner.Parent = FloatDot
+
+-- Create MacLib Window
+local Window = MacLib:Window({
+    Title = "megui",
+    Subtitle = "ONE BLOCK HORRORS BUT GUN",
+    Size = UDim2.fromOffset(660, 420),
+    DragStyle = 1,
+    DisabledWindowControls = {},
+    ShowUserInfo = true,
+    Keybind = Enum.KeyCode.RightShift,
+    AcrylicBlur = true,
+})
+
+local function notify(title, msg)
+    pcall(function()
+        Window:Notify({
+            Title = title,
+            Description = msg,
+            Lifetime = 4,
+        })
+    end)
+end
+
+-- Locate MacLib's ScreenGui for Menu Scale & Background Image injection
+local macLibGui = nil
+for _, child in ipairs(guiParent:GetChildren()) do
+    if child:IsA("ScreenGui") and child ~= AuxGui and child:FindFirstChild("Base", true) then
+        macLibGui = child
+        break
+    end
+end
+if not macLibGui then
+    for _, child in ipairs(guiParent:GetChildren()) do
+        if child:IsA("ScreenGui") and child ~= AuxGui and string.find(string.lower(child.Name), "maclib") then
+            macLibGui = child
+            break
+        end
+    end
+end
+
+local macBaseFrame = macLibGui and (macLibGui:FindFirstChild("Base") or macLibGui:FindFirstChildWhichIsA("Frame"))
+local macScale = nil
+if macBaseFrame then
+    macScale = macBaseFrame:FindFirstChildOfClass("UIScale") or Instance.new("UIScale")
+    local cam = Workspace.CurrentCamera
+    if cam and cam.ViewportSize.X < 900 then
+        macScale.Scale = 0.72
+    else
+        macScale.Scale = 1.0
+    end
+    macScale.Parent = macBaseFrame
+end
+
+local bgImageLabel = nil
+if macBaseFrame then
+    bgImageLabel = Instance.new("ImageLabel")
+    bgImageLabel.Name = "MeguiBackgroundImage"
+    bgImageLabel.Size = UDim2.fromScale(1, 1)
+    bgImageLabel.BackgroundTransparency = 1
+    bgImageLabel.Image = ""
+    bgImageLabel.ImageTransparency = 0.35
+    bgImageLabel.ScaleType = Enum.ScaleType.Crop
+    bgImageLabel.ZIndex = 0
+    bgImageLabel.Visible = false
+    bgImageLabel.Parent = macBaseFrame
+    local bgCorner = Instance.new("UICorner")
+    bgCorner.CornerRadius = UDim.new(0, 10)
+    bgCorner.Parent = bgImageLabel
+end
+
+-- Draggable Floating Toggle (works on both Delta mobile & PC)
+do
+    local dragging, moved, dragStart, startPos = false, false, nil, nil
+    track(FloatingBtn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            moved = false
+            dragStart = input.Position
+            startPos = FloatingBtn.Position
+        end
+    end))
+    track(UserInputService.InputChanged:Connect(function(input)
+        if not dragging or not dragStart or not startPos then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch then
+            local delta = input.Position - dragStart
+            if delta.Magnitude > 5 then moved = true end
+            FloatingBtn.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end))
+    track(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            if dragging then
+                dragging = false
+                if not moved then
+                    local okToggle = pcall(function()
+                        if Window.SetState and Window.GetState then
+                            Window:SetState(not Window:GetState())
+                        elseif macLibGui then
+                            macLibGui.Enabled = not macLibGui.Enabled
+                        end
+                    end)
+                    if not okToggle and macLibGui then
+                        macLibGui.Enabled = not macLibGui.Enabled
+                    end
+                end
+            end
+        end
+    end))
+end
+
+-- ============================================================================
+-- Feature State
+-- ============================================================================
+local state = {
+    Aimbot = false,
+    Triggerbot = false,
+    TriggerDelay = 0.08,
+    AimHoldMode = "Always", -- "Always" | "Hold RMB"
+    ShowFov = true,
+    FovRadius = 120,
+    MaxDistance = 300,
+    AimPlayers = false,
+    AimNPCs = true,
+    FovColors = {
+        Blue  = Color3.fromRGB(90, 150, 255),
+        Green = Color3.fromRGB(80, 220, 120),
+        Red   = Color3.fromRGB(255, 85, 95),
+        White = Color3.fromRGB(245, 247, 252),
+    },
+    FovColorName = "Blue",
+    Smoothness = 5,
+    TeamCheck = true,
+    WallCheck = true,
+    TargetPart = "Head",
+
+    SilentKillAura = false,
+    PelletStack = false,
+    PelletSplit = false,
+    NoRecoil = false,
+    NoSpread = false,
+    ExtendRange = false,
+    AutoReload = false,
+    AutoEnterRange = false,
+
+    AntiKnockback = false,
+    InfStamina = false,
+    GunSniper = false,
+    AntiLag = false,
+
+    CameraFovEnabled = false,
+    CameraFovValue = 90,
+    CameraFovOriginal = nil,
+}
+
+local function updateStatusDot()
+    local active = state.Aimbot or state.Triggerbot or state.SilentKillAura
+    FloatDot.BackgroundColor3 = active and Color3.fromRGB(72, 204, 132) or Color3.fromRGB(145, 152, 170)
+    floatStroke.Color = active and Color3.fromRGB(72, 204, 132) or Color3.fromRGB(80, 136, 255)
+end
+
+local function updateFovVisual()
+    local d = state.FovRadius * 2
+    FovCircle.Size = UDim2.fromOffset(d, d)
+    fovStroke.Color = state.FovColors[state.FovColorName] or Color3.fromRGB(90, 150, 255)
+    FovCircle.Visible = (state.Aimbot or state.Triggerbot) and state.ShowFov
+end
+
+-- ============================================================================
+-- Target Acquisition (Players + NPCs)
+-- ============================================================================
+local npcCache = {}
+local npcCacheInit = false
+
+local function tryRegisterNpc(inst)
+    if not inst:IsA("Humanoid") then return end
+    local model = inst.Parent
+    if not model or not model:IsA("Model") then return end
+    if Players:GetPlayerFromCharacter(model) ~= nil or model == LocalPlayer.Character then return end
+    npcCache[model] = inst
+end
+
+local function ensureNpcCache()
+    if npcCacheInit then return end
+    npcCacheInit = true
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("Humanoid") then tryRegisterNpc(d) end
+    end
+    track(Workspace.DescendantAdded:Connect(function(d)
+        if d:IsA("Humanoid") then tryRegisterNpc(d) end
+    end))
+    track(Workspace.DescendantRemoving:Connect(function(d)
+        if npcCache[d] then
+            npcCache[d] = nil
+        elseif d:IsA("Humanoid") and d.Parent and npcCache[d.Parent] == d then
+            npcCache[d.Parent] = nil
+        end
+    end))
+end
+
+local function isSameTeam(player)
+    if not state.TeamCheck then return false end
+    if LocalPlayer.Team ~= nil and player.Team ~= nil then
+        return LocalPlayer.Team == player.Team
+    end
+    if LocalPlayer.Neutral == false and player.Neutral == false then
+        return LocalPlayer.TeamColor == player.TeamColor
+    end
+    return false
+end
+
+local function getTargetPart(char)
+    local part = char:FindFirstChild(state.TargetPart)
+    if part and part:IsA("BasePart") then return part end
+    local fb = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head")
+    return (fb and fb:IsA("BasePart")) and fb or nil
+end
+
+local function isFiniteVec3(v)
+    return v.X == v.X and v.Y == v.Y and v.Z == v.Z
+        and math.abs(v.X) < 1e6 and math.abs(v.Y) < 1e6 and math.abs(v.Z) < 1e6
+end
+
+local function hasLOS(camPos, part, char)
+    if not state.WallCheck then return true end
+    local dir = part.Position - camPos
+    if dir.Magnitude <= 0.001 then return true end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    if LocalPlayer.Character then
+        params.FilterDescendantsInstances = { LocalPlayer.Character }
+    end
+    params.IgnoreWater = true
+    local res = Workspace:Raycast(camPos, dir, params)
+    return (not res) or res.Instance:IsDescendantOf(char)
+end
+
+local function collectTargets(camera, ignoreFovAndWalls)
+    local list = {}
+    local camPos = camera.CFrame.Position
+    local vp = camera.ViewportSize
+    local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+
+    local function consider(model, hum)
+        if not model or not model:IsDescendantOf(Workspace) or not hum or hum.Health <= 0 then return end
+        local part = getTargetPart(model)
+        if not part or not isFiniteVec3(part.Position) then return end
+        local worldDist = (part.Position - camPos).Magnitude
+        if worldDist > state.MaxDistance then return end
+        if ignoreFovAndWalls then
+            table.insert(list, { Model = model, Part = part, WorldDist = worldDist, ScreenDist = 0 })
+            return
+        end
+        local sp, onScreen = camera:WorldToViewportPoint(part.Position)
+        if onScreen and sp.Z > 0 then
+            local sd = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+            if sd <= state.FovRadius and hasLOS(camPos, part, model) then
+                table.insert(list, { Model = model, Part = part, WorldDist = worldDist, ScreenDist = sd })
+            end
+        end
+    end
+
+    if state.AimPlayers then
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and not isSameTeam(p) then
+                local c = p.Character
+                consider(c, c and c:FindFirstChildOfClass("Humanoid"))
+            end
+        end
+    end
+    if state.AimNPCs then
+        ensureNpcCache()
+        for m, h in pairs(npcCache) do
+            if not m:IsDescendantOf(Workspace) or h.Parent ~= m or Players:GetPlayerFromCharacter(m) ~= nil then
+                npcCache[m] = nil
+            else
+                consider(m, h)
+            end
+        end
+    end
+    return list
+end
+
+-- ============================================================================
+-- Aimbot + Triggerbot Loop
+-- ============================================================================
+local aimConn, lastTrig = nil, 0
+local function syncAimLoop()
+    if not (state.Aimbot or state.Triggerbot) then
+        if aimConn then aimConn:Disconnect(); aimConn = nil end
+        return
+    end
+    if aimConn then return end
+    aimConn = RunService.RenderStepped:Connect(function()
+        local camera = Workspace.CurrentCamera
+        if not camera then return end
+
+        if state.Aimbot then
+            local allow = (state.AimHoldMode == "Always") or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+            if allow then
+                local candidates = collectTargets(camera, false)
+                local best = nil
+                for _, item in ipairs(candidates) do
+                    if not best or item.ScreenDist < best.ScreenDist then best = item end
+                end
+                if best then
+                    local goal = CFrame.lookAt(camera.CFrame.Position, best.Part.Position)
+                    if state.Smoothness <= 1 then
+                        camera.CFrame = goal
+                    else
+                        camera.CFrame = camera.CFrame:Lerp(goal, math.clamp(1 / state.Smoothness, 0.05, 1))
+                    end
+                end
+            end
+        end
+
+        if state.Triggerbot and (os.clock() - lastTrig >= state.TriggerDelay) then
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            if LocalPlayer.Character then params.FilterDescendantsInstances = { LocalPlayer.Character } end
+            params.IgnoreWater = true
+            local res = Workspace:Raycast(camera.CFrame.Position, camera.CFrame.LookVector * state.MaxDistance, params)
+            local model = res and res.Instance and res.Instance:FindFirstAncestorOfClass("Model")
+            local hum = model and model:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 then
+                local p = Players:GetPlayerFromCharacter(model)
+                local ok = p and (state.AimPlayers and p ~= LocalPlayer and not isSameTeam(p)) or (not p and state.AimNPCs)
+                if ok then
+                    lastTrig = os.clock()
+                    local char = LocalPlayer.Character
+                    local tool = char and char:FindFirstChildOfClass("Tool")
+                    if tool then pcall(function() tool:Activate() end) end
+                    pcall(function()
+                        if mouse1click then mouse1click() end
+                    end)
+                end
+            end
+        end
+    end)
+end
+
+-- ============================================================================
+-- Camera FOV, Anti Knockback, Anti-Lag, Utility & Combat Loops
+-- ============================================================================
+local camFovConn = nil
+local function stopCamFov()
+    if camFovConn then camFovConn:Disconnect(); camFovConn = nil end
+    if Workspace.CurrentCamera and state.CameraFovOriginal ~= nil then
+        Workspace.CurrentCamera.FieldOfView = state.CameraFovOriginal
+    end
+    state.CameraFovOriginal = nil
+end
+
+local function startCamFov()
+    stopCamFov()
+    if Workspace.CurrentCamera then
+        state.CameraFovOriginal = Workspace.CurrentCamera.FieldOfView
+        Workspace.CurrentCamera.FieldOfView = state.CameraFovValue
+    end
+    camFovConn = RunService.RenderStepped:Connect(function()
+        if not state.CameraFovEnabled then return end
+        local c = Workspace.CurrentCamera
+        if c then
+            if state.CameraFovOriginal == nil then state.CameraFovOriginal = c.FieldOfView end
+            c.FieldOfView = state.CameraFovValue
+        end
+    end)
+end
+
+local kbConn = nil
+local KB_CLASSES = { BodyVelocity = true, LinearVelocity = true, BodyForce = true, VectorForce = true, BodyThrust = true }
+local function syncAntiKb()
+    if not state.AntiKnockback then
+        if kbConn then kbConn:Disconnect(); kbConn = nil end
+        return
+    end
+    if kbConn then return end
+    kbConn = RunService.Heartbeat:Connect(function()
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not root or not hum then return end
+        for _, ch in ipairs(root:GetChildren()) do
+            if KB_CLASSES[ch.ClassName] then ch:Destroy() end
+        end
+        if hum.MoveDirection.Magnitude < 0.05 then
+            local v = root.AssemblyLinearVelocity
+            if math.abs(v.X) > 25 or math.abs(v.Z) > 25 then
+                root.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+            end
+        end
+    end)
+end
+
+local antiLagConn = nil
+local function optimizeInstance(inst)
+    if inst:IsA("BasePart") then
+        inst.CastShadow = false
+        if inst.Material ~= Enum.Material.SmoothPlastic then
+            inst.Material = Enum.Material.SmoothPlastic
+        end
+    elseif inst:IsA("Decal") or inst:IsA("Texture") then
+        inst.Transparency = 1
+    elseif inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Smoke")
+        or inst:IsA("Fire") or inst:IsA("Sparkles") then
+        inst.Enabled = false
+    elseif inst:IsA("PostEffect") then
+        inst.Enabled = false
+    end
+end
+
+local function applyAntiLag(enabled)
+    state.AntiLag = enabled
+    if antiLagConn then
+        antiLagConn:Disconnect()
+        antiLagConn = nil
+    end
+    if not enabled then
+        return
+    end
+
+    pcall(function()
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 9e9
+        for _, fx in ipairs(Lighting:GetChildren()) do
+            if fx:IsA("PostEffect") then
+                fx.Enabled = false
+            end
+        end
+    end)
+
+    pcall(function()
+        local terrain = Workspace:FindFirstChildOfClass("Terrain")
+        if terrain then
+            terrain.WaterWaveSize = 0
+            terrain.WaterWaveSpeed = 0
+            terrain.WaterReflectance = 0
+            terrain.WaterTransparency = 0
+        end
+    end)
+
+    pcall(function()
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end)
+
+    for _, desc in ipairs(Workspace:GetDescendants()) do
+        pcall(optimizeInstance, desc)
+    end
+
+    antiLagConn = Workspace.DescendantAdded:Connect(function(desc)
+        if state.AntiLag then
+            pcall(optimizeInstance, desc)
+        end
+    end)
+    notify("Anti-Lag", "Enabled FPS optimization")
+end
+
+local bgRunning = false
+local function ensureBgLoop()
+    if bgRunning then return end
+    bgRunning = true
+    task.spawn(function()
+        while bgRunning and AuxGui.Parent do
+            local char = LocalPlayer.Character
+            local tool = char and char:FindFirstChildOfClass("Tool")
+            local camera = Workspace.CurrentCamera
+
+            if state.AutoEnterRange and char and camera then
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health > 0 then
+                    local targs = collectTargets(camera, true)
+                    local near = nil
+                    for _, it in ipairs(targs) do
+                        if not near or it.WorldDist < near.WorldDist then near = it end
+                    end
+                    if near and near.WorldDist > 12 then hum:MoveTo(near.Part.Position) end
+                end
+            end
+
+            if state.AutoReload and tool then
+                local empty = false
+                for _, k in ipairs(GAME_CONFIG.MagKeys) do
+                    local a = tool:GetAttribute(k)
+                    if type(a) == "number" and a <= 0 then empty = true; break end
+                    local vo = tool:FindFirstChild(k)
+                    if vo and vo:IsA("ValueBase") and type(vo.Value) == "number" and vo.Value <= 0 then empty = true; break end
+                end
+                if empty then
+                    local rr = resolvePath(ReplicatedStorage, GAME_CONFIG.ReloadRemotePath)
+                    if rr and rr:IsA("RemoteEvent") then
+                        pcall(function() rr:FireServer(tool) end)
+                    else
+                        pcall(function()
+                            local vim = game:GetService("VirtualInputManager")
+                            vim:SendKeyEvent(true, Enum.KeyCode.R, false, game)
+                            task.wait(0.05)
+                            vim:SendKeyEvent(false, Enum.KeyCode.R, false, game)
+                        end)
+                    end
+                end
+            end
+
+            if tool and (state.NoRecoil or state.NoSpread or state.ExtendRange) then
+                local function patch(keys, val)
+                    for _, k in ipairs(keys) do
+                        if tool:GetAttribute(k) ~= nil then tool:SetAttribute(k, val) end
+                        local d = tool:FindFirstChild(k, true)
+                        if d and (d:IsA("NumberValue") or d:IsA("IntValue")) then d.Value = val end
+                    end
+                end
+                if state.NoRecoil then patch(GAME_CONFIG.RecoilKeys, 0) end
+                if state.NoSpread then patch(GAME_CONFIG.SpreadKeys, 0) end
+                if state.ExtendRange then patch(GAME_CONFIG.RangeKeys, state.MaxDistance) end
+            end
+
+            if state.InfStamina and GAME_CONFIG.StaminaKey then
+                local k = GAME_CONFIG.StaminaKey
+                if LocalPlayer:GetAttribute(k) ~= nil then LocalPlayer:SetAttribute(k, 100) end
+                if char then
+                    if char:GetAttribute(k) ~= nil then char:SetAttribute(k, 100) end
+                    local v = char:FindFirstChild(k, true)
+                    if v and (v:IsA("NumberValue") or v:IsA("IntValue")) then v.Value = 100 end
+                end
+            end
+
+            if state.SilentKillAura then
+                local rem = resolvePath(ReplicatedStorage, GAME_CONFIG.ShootRemotePath)
+                if rem and GAME_CONFIG.BuildShootArgs and camera and tool then
+                    local targs = collectTargets(camera, true)
+                    local cnt = state.PelletStack and GAME_CONFIG.PelletStackCount or 1
+                    local mobs = state.PelletSplit and GAME_CONFIG.PelletSplitMaxMobs or 1
+                    for i = 1, math.min(#targs, mobs) do
+                        for _ = 1, cnt do
+                            local args = GAME_CONFIG.BuildShootArgs(tool, targs[i].Part, camera.CFrame.Position)
+                            pcall(function()
+                                if rem:IsA("RemoteEvent") then rem:FireServer(table.unpack(args))
+                                elseif rem:IsA("RemoteFunction") then rem:InvokeServer(table.unpack(args)) end
+                            end)
+                        end
+                    end
+                end
+            end
+
+            task.wait(0.15)
+        end
+        bgRunning = false
+    end)
+end
+
+local sniperRunning = false
+local function runSniper()
+    if sniperRunning then return end
+    local rem = resolvePath(ReplicatedStorage, GAME_CONFIG.RerollRemotePath)
+    if not rem then
+        notify("Gun Sniper", "Set GAME_CONFIG.RerollRemotePath first")
+        return
+    end
+    sniperRunning = true
+    task.spawn(function()
+        while sniperRunning and state.GunSniper and AuxGui.Parent do
+            local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+            local ch = LocalPlayer.Character
+            if (ch and ch:FindFirstChild(GAME_CONFIG.TargetGunName)) or (bp and bp:FindFirstChild(GAME_CONFIG.TargetGunName)) then
+                notify("Gun Sniper", "Found " .. GAME_CONFIG.TargetGunName)
+                state.GunSniper = false
+                break
+            end
+            pcall(function()
+                if rem:IsA("RemoteEvent") then rem:FireServer()
+                elseif rem:IsA("RemoteFunction") then rem:InvokeServer() end
+            end)
+            task.wait(GAME_CONFIG.RerollDelaySec)
+        end
+        sniperRunning = false
+    end)
+end
+
+local function applyBackgroundImage(rawInput)
+    if not bgImageLabel then
+        notify("Background", "Could not attach BG image to MacLib frame")
+        return
+    end
+    local trimmed = string.gsub(rawInput or "", "^%s*(.-)%s*$", "%1")
+    if trimmed == "" then
+        bgImageLabel.Image = ""
+        bgImageLabel.Visible = false
+        return
+    end
+
+    local numericId = string.match(trimmed, "^rbxassetid://(%d+)$")
+        or string.match(trimmed, "^(%d+)$")
+        or string.match(trimmed, "roblox%.com/[^%d]*(%d+)")
+    if numericId then
+        bgImageLabel.Image = "rbxassetid://" .. numericId
+        bgImageLabel.Visible = true
+        notify("Background", "Applied Asset ID: " .. numericId)
+        return
+    end
+
+    if string.match(trimmed, "^https?://") then
+        if getcustomasset and writefile then
+            local ok, err = pcall(function()
+                local data = game:HttpGet(trimmed)
+                writefile("megui_bg_custom.png", data)
+                bgImageLabel.Image = getcustomasset("megui_bg_custom.png")
+                bgImageLabel.Visible = true
+            end)
+            if ok then
+                notify("Background", "Applied custom URL image")
+            else
+                notify("Background", "URL load failed: " .. tostring(err))
+            end
+        else
+            notify("Background", "Executor lacks getcustomasset; use rbxassetid://ID")
+        end
+        return
+    end
+
+    notify("Background", "Paste rbxassetid://ID or https:// image link")
+end
+
+local function dumpInspector()
+    print("=== [megui INSPECTOR] " .. GAME_CONFIG.GameName .. " ===")
+    for _, inst in ipairs(ReplicatedStorage:GetDescendants()) do
+        if inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") then
+            print(string.format("[%s] %s", inst.ClassName, inst:GetFullName()))
+        end
+    end
+    local tool = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Tool")
+    if tool then
+        print("--- Tool: " .. tool.Name .. " ---")
+        for k, v in pairs(tool:GetAttributes()) do print("  Attr", k, "=", v) end
+        for _, d in ipairs(tool:GetDescendants()) do
+            if d:IsA("ValueBase") then print("  Val", d:GetFullName(), "=", d.Value) end
+        end
+    end
+    notify("Inspector", "Dumped Remotes & Tool to Console (F9)")
+end
+
+-- ============================================================================
+-- Build MacLib Tabs & Sections
+-- ============================================================================
+local TabGroup = Window:TabGroup()
+local AimTab = TabGroup:Tab({ Name = "Aimbot & Combat" })
+local FovTab = TabGroup:Tab({ Name = "FOV & Visuals" })
+local SysTab = TabGroup:Tab({ Name = "Player & Settings" })
+
+-- Tab 1: Aimbot & Combat
+local aimLeft = AimTab:Section({ Side = "Left" })
+local combatRight = AimTab:Section({ Side = "Right" })
+
+aimLeft:Toggle({
+    Name = "Enable Aimbot",
+    Default = false,
+    Callback = function(v)
+        state.Aimbot = v
+        updateFovVisual()
+        updateStatusDot()
+        syncAimLoop()
+    end,
+}, "AimbotEnabled")
+
+aimLeft:Toggle({
+    Name = "Triggerbot",
+    Default = false,
+    Callback = function(v)
+        state.Triggerbot = v
+        updateFovVisual()
+        updateStatusDot()
+        syncAimLoop()
+    end,
+}, "TriggerbotEnabled")
+
+aimLeft:Toggle({
+    Name = "Aim NPCs / Mobs",
+    Default = true,
+    Callback = function(v)
+        state.AimNPCs = v
+        if v then ensureNpcCache() end
+    end,
+}, "AimNPCs")
+
+aimLeft:Toggle({
+    Name = "Aim Players",
+    Default = false,
+    Callback = function(v)
+        state.AimPlayers = v
+    end,
+}, "AimPlayers")
+
+aimLeft:Toggle({
+    Name = "Team Check",
+    Default = true,
+    Callback = function(v)
+        state.TeamCheck = v
+    end,
+}, "TeamCheck")
+
+aimLeft:Toggle({
+    Name = "Wall Check",
+    Default = true,
+    Callback = function(v)
+        state.WallCheck = v
+    end,
+}, "WallCheck")
+
+pcall(function()
+    aimLeft:Dropdown({
+        Name = "Target Part",
+        Options = { "Head", "HumanoidRootPart", "UpperTorso" },
+        Default = 1,
+        Callback = function(v)
+            state.TargetPart = v
+        end,
+    }, "TargetPart")
+end)
+
+pcall(function()
+    aimLeft:Dropdown({
+        Name = "PC Aim Mode",
+        Options = { "Always", "Hold RMB" },
+        Default = 1,
+        Callback = function(v)
+            state.AimHoldMode = v
+        end,
+    }, "AimMode")
+end)
+
+aimLeft:Slider({
+    Name = "Smoothness",
+    Default = 5,
+    Minimum = 1,
+    Maximum = 20,
+    DisplayMethod = "Value",
+    Callback = function(v)
+        state.Smoothness = v
+    end,
+}, "Smoothness")
+
+aimLeft:Slider({
+    Name = "Max Distance (studs)",
+    Default = 300,
+    Minimum = 50,
+    Maximum = 1000,
+    DisplayMethod = "Value",
+    Callback = function(v)
+        state.MaxDistance = v
+    end,
+}, "MaxDistance")
+
+combatRight:Toggle({
+    Name = "Silent Kill Aura [Cfg]",
+    Default = false,
+    Callback = function(v)
+        state.SilentKillAura = v
+        updateStatusDot()
+        if v and (not GAME_CONFIG.ShootRemotePath or not GAME_CONFIG.BuildShootArgs) then
+            notify("Silent Kill Aura", "Set ShootRemotePath & BuildShootArgs in GAME_CONFIG")
+        end
+        if v then ensureNpcCache(); ensureBgLoop() end
+    end,
+}, "SilentKillAura")
+
+combatRight:Toggle({
+    Name = "Pellet Stack [Cfg]",
+    Default = false,
+    Callback = function(v)
+        state.PelletStack = v
+        if v and not GAME_CONFIG.ShootRemotePath then
+            notify("Pellet Stack", "Set ShootRemotePath in GAME_CONFIG")
+        end
+    end,
+}, "PelletStack")
+
+combatRight:Toggle({
+    Name = "Pellet Split [Cfg]",
+    Default = false,
+    Callback = function(v)
+        state.PelletSplit = v
+        if v and not GAME_CONFIG.ShootRemotePath then
+            notify("Pellet Split", "Set ShootRemotePath in GAME_CONFIG")
+        end
+    end,
+}, "PelletSplit")
+
+combatRight:Toggle({
+    Name = "No Recoil (Tool)",
+    Default = false,
+    Callback = function(v)
+        state.NoRecoil = v
+        if v then ensureBgLoop() end
+    end,
+}, "NoRecoil")
+
+combatRight:Toggle({
+    Name = "No Spread (Tool)",
+    Default = false,
+    Callback = function(v)
+        state.NoSpread = v
+        if v then ensureBgLoop() end
+    end,
+}, "NoSpread")
+
+combatRight:Toggle({
+    Name = "Extend Gun Range",
+    Default = false,
+    Callback = function(v)
+        state.ExtendRange = v
+        if v then ensureBgLoop() end
+    end,
+}, "ExtendRange")
+
+combatRight:Toggle({
+    Name = "Auto Reload",
+    Default = false,
+    Callback = function(v)
+        state.AutoReload = v
+        if v then ensureBgLoop() end
+    end,
+}, "AutoReload")
+
+combatRight:Toggle({
+    Name = "Auto Enter Range",
+    Default = false,
+    Callback = function(v)
+        state.AutoEnterRange = v
+        if v then ensureNpcCache(); ensureBgLoop() end
+    end,
+}, "AutoEnterRange")
+
+-- Tab 2: FOV & Visuals
+local fovLeft = FovTab:Section({ Side = "Left" })
+local fovRight = FovTab:Section({ Side = "Right" })
+
+fovLeft:Toggle({
+    Name = "Show FOV Circle",
+    Default = true,
+    Callback = function(v)
+        state.ShowFov = v
+        updateFovVisual()
+    end,
+}, "ShowFov")
+
+fovLeft:Slider({
+    Name = "Aimbot FOV (px)",
+    Default = 120,
+    Minimum = 40,
+    Maximum = 300,
+    DisplayMethod = "Value",
+    Callback = function(v)
+        state.FovRadius = v
+        updateFovVisual()
+    end,
+}, "AimbotFov")
+
+pcall(function()
+    fovLeft:Dropdown({
+        Name = "FOV Color",
+        Options = { "Blue", "Green", "Red", "White" },
+        Default = 1,
+        Callback = function(v)
+            state.FovColorName = v
+            updateFovVisual()
+        end,
+    }, "FovColor")
+end)
+
+fovRight:Toggle({
+    Name = "Custom Camera FOV",
+    Default = false,
+    Callback = function(v)
+        state.CameraFovEnabled = v
+        if v then startCamFov() else stopCamFov() end
+    end,
+}, "CustomCamFov")
+
+fovRight:Slider({
+    Name = "Camera FOV (deg)",
+    Default = 90,
+    Minimum = 40,
+    Maximum = 120,
+    DisplayMethod = "Value",
+    Callback = function(v)
+        state.CameraFovValue = v
+        if state.CameraFovEnabled and Workspace.CurrentCamera then
+            Workspace.CurrentCamera.FieldOfView = v
+        end
+    end,
+}, "CamFovDeg")
+
+fovRight:Button({
+    Name = "Reset Camera FOV (70)",
+    Callback = function()
+        state.CameraFovEnabled = false
+        stopCamFov()
+        if Workspace.CurrentCamera then
+            Workspace.CurrentCamera.FieldOfView = 70
+        end
+    end,
+})
+
+-- Tab 3: Player & Settings
+local playerLeft = SysTab:Section({ Side = "Left" })
+local sysRight = SysTab:Section({ Side = "Right" })
+
+playerLeft:Toggle({
+    Name = "Anti-Lag (FPS Boost)",
+    Default = false,
+    Callback = function(v)
+        applyAntiLag(v)
+    end,
+}, "AntiLag")
+
+playerLeft:Toggle({
+    Name = "Anti Knockback",
+    Default = false,
+    Callback = function(v)
+        state.AntiKnockback = v
+        syncAntiKb()
+    end,
+}, "AntiKnockback")
+
+playerLeft:Toggle({
+    Name = "Inf Stamina [Cfg]",
+    Default = false,
+    Callback = function(v)
+        state.InfStamina = v
+        if v and not GAME_CONFIG.StaminaKey then
+            notify("Inf Stamina", "Set StaminaKey in GAME_CONFIG")
+        end
+        if v then ensureBgLoop() end
+    end,
+}, "InfStamina")
+
+playerLeft:Toggle({
+    Name = "Gun Sniper (Minigun) [Cfg]",
+    Default = false,
+    Callback = function(v)
+        state.GunSniper = v
+        if v then runSniper() end
+    end,
+}, "GunSniper")
+
+sysRight:Slider({
+    Name = "Menu Scale (%)",
+    Default = macScale and math.floor(macScale.Scale * 100 + 0.5) or 100,
+    Minimum = 55,
+    Maximum = 150,
+    DisplayMethod = "Value",
+    Callback = function(v)
+        if macScale then
+            macScale.Scale = v / 100
+        end
+    end,
+}, "MenuScale")
+
+pcall(function()
+    sysRight:Input({
+        Name = "BG Image URL/ID",
+        Placeholder = "rbxassetid://ID or https://...",
+        AcceptedCharacters = "All",
+        Callback = function(txt)
+            applyBackgroundImage(txt)
+        end,
+    }, "BgImageUrl")
+end)
+
+sysRight:Slider({
+    Name = "BG Opacity (%)",
+    Default = 65,
+    Minimum = 0,
+    Maximum = 100,
+    DisplayMethod = "Value",
+    Callback = function(v)
+        if bgImageLabel then
+            bgImageLabel.ImageTransparency = 1 - (v / 100)
+        end
+    end,
+}, "BgOpacity")
+
+sysRight:Button({
+    Name = "Clear Background",
+    Callback = function()
+        applyBackgroundImage("")
+    end,
+})
+
+sysRight:Button({
+    Name = "Dump Remotes & Tool (F9)",
+    Callback = dumpInspector,
+})
+
+sysRight:Button({
+    Name = "Unload megui",
+    Callback = function()
+        state.Aimbot = false
+        state.Triggerbot = false
+        state.SilentKillAura = false
+        state.AutoReload = false
+        state.AutoEnterRange = false
+        state.AntiKnockback = false
+        state.InfStamina = false
+        state.GunSniper = false
+        state.AntiLag = false
+        bgRunning = false
+        sniperRunning = false
+        syncAimLoop()
+        stopCamFov()
+        syncAntiKb()
+        if antiLagConn then antiLagConn:Disconnect(); antiLagConn = nil end
+        for _, c in ipairs(connections) do
+            if c.Connected then c:Disconnect() end
+        end
+        table.clear(connections)
+        if AuxGui.Parent then AuxGui:Destroy() end
+        pcall(function()
+            if Window.Unload then Window:Unload()
+            elseif macLibGui then macLibGui:Destroy() end
+        end)
+    end,
+
+})
